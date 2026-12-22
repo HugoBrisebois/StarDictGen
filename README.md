@@ -1,1 +1,2 @@
-# StarDictGen
+# Dictionary Generator
+
