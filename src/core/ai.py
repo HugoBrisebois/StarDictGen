@@ -14,9 +14,9 @@ class LoreEntry(BaseModel):
     term: str
     aliases: list[str] = Field(default_factory=list)
     category: str = Field(description="character, faction, place, concept, or artifact")
-    roe_or_sigil: str = Field(default="", description="Title, sigil, motto ot 3-6 word tag")
+    role_or_sigil: str = Field(default="", description="Title, sigil, motto ot 3-6 word tag")
     affiliation: str = Field(default="", description="House, order, planet or faction")
-    key_ties: str list[str] = Field(default_factory=list, description="1-2 keyrelationships or traits")
+    key_ties: str list[str] = Field(default_factory=list, description="1-2 key relationships or traits")
     short_def: str = Field(
         description="Spoiler-safe Kobo popup definition, under 40 words"
     )
