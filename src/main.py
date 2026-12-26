@@ -4,35 +4,51 @@ import argparse
 import hashlib
 import html
 import json
+import os
 import sqlite3
 import subprocess
+import zipfile
 from pathlib import Path
 from typing import Any
 
-from core.wiki.WikiScraper import get_lore_sections
+from pydantic import ValidationError
 
 from core.ai import LoreClient, LoreEntry
+from core.wiki import get_lore_sections
 
 
-def init_db(db_path) -> sqlite3.Connection:
+def validate_entry(item: dict[str, Any]) -> LoreEntry:
+    if hasattr(LoreEntry, "model_validate"):
+        return LoreEntry.model_validate(item)
+    return LoreEntry.parse_obj(item)  # type: ignore[attr-defined]
+
+
+def dump_entry(entry: LoreEntry) -> dict[str, Any]:
+    if hasattr(entry, "model_dump"):
+        return entry.model_dump()
+    return entry.dict()  # type: ignore[attr-defined]
+
+
+def init_db(db_path: Path) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path)
     conn.execute(
         """
-            CREATE TABLE IF NOT EXISTS lore_cache (
+        CREATE TABLE IF NOT EXISTS lore_cache (
             cache_key TEXT PRIMARY KEY,
             title TEXT NOT NULL,
             author TEXT NOT NULL,
             cutoff TEXT NOT NULL,
             source_tier TEXT NOT NULL,
-            entries_json TEXT NOT NULL,
-            )
+            sources_json TEXT NOT NULL,
+            entries_json TEXT NOT NULL
+        )
         """
     )
     conn.commit()
     return conn
 
 
-def macke_cache_key(
+def make_cache_key(
     title: str, author: str, cutoff: str, wiki_url: str, terms: list[str]
 ) -> str:
     payload = json.dumps(
@@ -41,7 +57,7 @@ def macke_cache_key(
             "author": author.strip().lower(),
             "cutoff": cutoff.strip().lower(),
             "wiki_url": wiki_url.strip().lower(),
-            "terms": [t.strip().cutoff().lower() for t in terms],
+            "terms": [t.strip().lower() for t in terms],
         },
         sort_keys=True,
     )
@@ -67,7 +83,7 @@ def format_wiki_context(sections: list[dict[str, Any]], max_chars: int = 14000) 
     return "".join(parts)
 
 
-def write_dictfile(entries: list[Loreentry], out_df: Path) -> None:
+def write_dictfile(entries: list[LoreEntry], out_df: Path) -> None:
     lines: list[str] = []
     seen_heads: set[str] = set()
 
@@ -83,7 +99,7 @@ def write_dictfile(entries: list[Loreentry], out_df: Path) -> None:
             if clean_alias and clean_alias.lower() != head.lower():
                 lines.append(f"& {clean_alias}")
 
-        cat = html.escape(entry.category.strip() != head.lower())
+        cat = html.escape(entry.category.strip() or "lore")
         definition = html.escape(entry.short_def.strip())
         spoiler_note = "" if entry.spoiler_safe else " <b>[check cutoff]</b>"
         lines.append(f": <i>{cat}</i><br>{definition}{spoiler_note}")
@@ -94,7 +110,30 @@ def write_dictfile(entries: list[Loreentry], out_df: Path) -> None:
 
 def run_dictgen(df_path: Path, out_zip: Path, dictgen_bin: str) -> None:
     out_zip.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run([dictgen_bin, str(df_path), "-o", str(out_zip)], check=True)
+    if out_zip.exists():
+        out_zip.unlink()
+    subprocess.run(
+        [dictgen_bin, "-I", "remove", "-o", str(out_zip), str(df_path)],
+        check=True,
+    )
+    if not zipfile.is_zipfile(out_zip):
+        out_zip.unlink(missing_ok=True)
+        raise RuntimeError(
+            f"{dictgen_bin} did not create a valid ZIP dictionary. "
+            "The installed 'dictgen' is likely the unrelated zxcvbn/zxcvbn-c "
+            "utility. Use a Kobo-compatible dictionary generator and pass its "
+            "binary with --dictgen-bin."
+        )
+
+
+def default_dictgen_bin() -> str:
+    configured = os.environ.get("DICTGEN_BIN")
+    if configured:
+        return configured
+    project_bin = Path(__file__).resolve().parents[1] / ".venv" / "bin" / "dictgen-kobo"
+    if project_bin.is_file():
+        return str(project_bin)
+    return "dictgen"
 
 
 def parse_args() -> argparse.Namespace:
@@ -119,7 +158,9 @@ def parse_args() -> argparse.Namespace:
         "--db", type=Path, default=Path("lore_cache.sqlite"), help="SQLite cache path"
     )
     parser.add_argument(
-        "--dictgen-bin", default="dictgen", help="Path to dictgen binary"
+        "--dictgen-bin",
+        default=default_dictgen_bin(),
+        help="Path to Kobo-compatible dictgen binary",
     )
     parser.add_argument("--refresh", action="store_true", help="Bypass SQLite cache")
     parser.add_argument(
@@ -136,65 +177,74 @@ def main() -> None:
     )
 
     conn = init_db(args.db)
-    row = (
-        None
-        if args.refresh
-        else conn.execute(
-            "SELECT source_tier, sources_json, entries_json FROM lore_cache WHERE cache_key = ?",
-            (cache_key,),
-        ).fetchone()
-    )
+    try:
+        row = (
+            None
+            if args.refresh
+            else conn.execute(
+                "SELECT source_tier, sources_json, entries_json FROM lore_cache WHERE cache_key = ?",
+                (cache_key,),
+            ).fetchone()
+        )
 
-    if row:
-        source_tier, source_json, entries_json = row
-        source = json.loads(sources_json)
-        entries = [LoreEntry.model_validate(item) for item in json.loads(entries_json)]
-    else:
-        sections = get_lore_sections(args.title)
-        contect = format_wiki_context(sections_found)
+        entries: list[LoreEntry] | None = None
+        source_tier = ""
+        sources: list[str] = []
 
-        client = LoreClient()
-        try:
-            if len(context.strip()) >= 500:
-                source_tier = "mediawiki"
-                sources = [args.wiki_url]
-            else:
-                cotext, sources = client.research_lore_brief(
+        if row:
+            source_tier, sources_json, entries_json = row
+            try:
+                sources = json.loads(sources_json)
+                entries = [validate_entry(item) for item in json.loads(entries_json)]
+            except (ValidationError, json.JSONDecodeError, TypeError):
+                entries = None  # Stale/corrupt cache row; regenerate cleanly
+
+        if entries is None:
+            sections = get_lore_sections(args.title, api_url=args.wiki_url)
+            context = format_wiki_context(sections)
+
+            client = LoreClient()
+            try:
+                if len(context.strip()) >= 500:
+                    source_tier = "mediawiki"
+                    sources = [args.wiki_url]
+                else:
+                    context, sources = client.research_lore_brief(
+                        title=args.title,
+                        author=args.author,
+                        spoiler_cutoff=args.cutoff or None,
+                    )
+                    source_tier = "web_grounded"
+
+                entries = client.compile_entries_batch(
                     title=args.title,
                     author=args.author,
+                    source_context=context,
+                    terms=terms or None,
                     spoiler_cutoff=args.cutoff or None,
                 )
-                source_tier = "web_grounded"
+            finally:
+                client.close()
 
-            entries = client.compile_entries_batch(
-                title=args.title,
-                author=args.author,
-                source_context=context,
-                terms=terms or None,
-                spoiler_cutoff=args.cutoff or None,
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO lore_cache
+                    (cache_key, title, author, cutoff, source_tier, sources_json, entries_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cache_key,
+                    args.title,
+                    args.author,
+                    args.cutoff,
+                    source_tier,
+                    json.dumps(sources),
+                    json.dumps([dump_entry(e) for e in entries]),
+                ),
             )
-        finally:
-            client.close()
-
-        conn.execute(
-            """
-            INSERT OR REPLACE INTO lore_cache
-                (cache_key, title, author, cutoff, source_tier, sources_json, entries_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                cache_key,
-                args.title,
-                args.author,
-                args.cutoff,
-                source_tier,
-                json.dumps(sources),
-                json.dumps([e.model_dump() for e in entries]),
-            ),
-        )
-        conn.commit()
-
-    conn.close()
+            conn.commit()
+    finally:
+        conn.close()
 
     slug = (
         "".join(ch if ch.isalnum() else "_" for ch in args.title.lower()).strip("_")
@@ -212,7 +262,7 @@ def main() -> None:
         "cutoff": args.cutoff,
         "source_tier": source_tier,
         "sources": sources,
-        "entries": [e.model_dump() for e in entries],
+        "entries": [dump_entry(e) for e in entries],
     }
     json_path.write_text(
         json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8"

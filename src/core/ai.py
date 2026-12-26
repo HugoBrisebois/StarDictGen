@@ -27,13 +27,24 @@ class LoreBatch(BaseModel):
 @dataclass
 class LoreClient:
     api_key: str | None = None
-    research_model: str = "gemini-2.5-flash"
-    compile_model: str = "gemini-2.5-flash"
+    research_model: str = "gemini-3.5-flash-lite"
+    compile_model: str = "gemini-3.5-flash-lite"
     max_retries: int = 4
 
     def __post_init__(self) -> None:
-        key = self.api_key or os.environ.get("GEMINI_API_KEY")
-        self._client = genai.Client(api_key=key) if key else genai.Client()
+        key = (self.api_key or os.environ.get("GEMINI_API_KEY") or "").strip()
+        self.research_model = (
+            os.environ.get("GEMINI_RESEARCH_MODEL") or self.research_model
+        ).strip()
+        self.compile_model = (
+            os.environ.get("GEMINI_COMPILE_MODEL") or self.compile_model
+        ).strip()
+        if not key:
+            raise RuntimeError(
+                "GEMINI_API_KEY is not set. Set it in the same terminal before "
+                "running DictionaryGenerator."
+            )
+        self._client = genai.Client(api_key=key)
 
     def close(self) -> None:
         self._client.close()
@@ -44,6 +55,16 @@ class LoreClient:
             try:
                 return fn()
             except APIError as exc:
+                message = str(exc)
+                if (
+                    getattr(exc, "code", None) == 400
+                    or "API_KEY_INVALID" in message
+                    or "API key not valid" in message
+                ):
+                    raise RuntimeError(
+                        "Google rejected the Gemini API key. Set GEMINI_API_KEY "
+                        "to a valid key in the same terminal, then rerun the command."
+                    ) from exc
                 is_quota = getattr(exc, "code", None) == 429 or "429" in str(exc)
                 if not is_quota or attempt == self.max_retries:
                     raise
